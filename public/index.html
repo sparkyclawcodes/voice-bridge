@@ -90,10 +90,8 @@ let mediaStream = null;
 let scriptNode = null;
 let recording = false;
 let processing = false;
-// Queue for sequential PCM chunk playback
-let playbackQueue = [];
-let isPlaying = false;
-let currentSampleRate = 24000;
+let expectingWav = false;
+let expectedWavSize = 0;
 
 const btn = document.getElementById("btn");
 const icon = document.getElementById("icon");
@@ -124,28 +122,13 @@ function ensureAudioCtx() {
   return audioCtx;
 }
 
-// --- PCM Playback (queue-based for gapless) ---
-function queuePcmChunk(int16ArrayBuffer, sampleRate) {
-  currentSampleRate = sampleRate;
-  playbackQueue.push(int16ArrayBuffer);
-  if (!isPlaying) playNext();
-}
-
-function playNext() {
-  if (playbackQueue.length === 0) { isPlaying = false; return; }
-  isPlaying = true;
+// --- WAV Playback (full file via decodeAudioData) ---
+async function playWav(arrayBuffer) {
   const ctx = ensureAudioCtx();
-  const buf = playbackQueue.shift();
-  const int16 = new Int16Array(buf);
-  const float32 = new Float32Array(int16.length);
-  for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
-
-  const audioBuffer = ctx.createBuffer(1, float32.length, currentSampleRate);
-  audioBuffer.getChannelData(0).set(float32);
+  const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
   const source = ctx.createBufferSource();
   source.buffer = audioBuffer;
   source.connect(ctx.destination);
-  source.onended = playNext;
   source.start();
 }
 
@@ -175,8 +158,9 @@ function connect() {
         case "response":
           addTranscript("Agent: " + msg.text, "agent-text");
           break;
-        case "audio_chunk":
-          currentSampleRate = msg.sampleRate || 24000;
+        case "audio_wav":
+          expectingWav = true;
+          expectedWavSize = msg.size || 0;
           break;
         case "audio_done":
           break;
@@ -187,10 +171,12 @@ function connect() {
           btn.classList.remove("disabled");
           break;
       }
-    } else {
-      // Binary = PCM audio chunk from TTS
+    } else if (expectingWav) {
+      // Binary = full WAV from TTS
+      expectingWav = false;
       const buf = await event.data.arrayBuffer();
-      queuePcmChunk(buf, currentSampleRate);
+      console.log(`[audio] received ${buf.byteLength} bytes, expected ${expectedWavSize}`);
+      playWav(buf);
     }
   };
 

@@ -6,13 +6,12 @@
  */
 
 const PORT = 3000;
-const LISTEN_WS = "ws://localhost:9801/ws/stream";
-const SPEAK_WS = "ws://localhost:9800/ws/stream";
 
 interface Session {
   sessionId: string;
   sttBuffer: Buffer[];
   processing: boolean;
+  history: Array<{ role: "user" | "agent"; text: string }>;
 }
 
 const sessions = new Map<string, Session>();
@@ -50,53 +49,60 @@ async function askAgent(
   }
 }
 
-/** Send text to speak server, get PCM audio chunks back */
+/** Use Haiku to determine TTS voice style from conversation context */
+async function getInstruct(
+  history: Array<{ role: "user" | "agent"; text: string }>,
+): Promise<string> {
+  const recent = history.slice(-6);
+  const context = recent
+    .map((h) => `${h.role === "user" ? "User" : "Agent"}: ${h.text}`)
+    .join("\n");
+
+  const prompt = `Given this conversation, suggest a very short TTS voice style instruction (2-5 words) for how the agent's last response should sound. Examples: "warm and friendly", "excited and enthusiastic", "calm and reassuring", "playful", "serious and concerned". Just output the instruction, nothing else.\n\n${context}`;
+
+  const proc = Bun.spawn(["claude", "-p", "--model", "haiku"], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  proc.stdin!.write(prompt);
+  proc.stdin!.end();
+
+  const output = await new Response(proc.stdout).text();
+  await proc.exited;
+
+  return output.trim().replace(/^["']|["']$/g, "");
+}
+
+/** Send text to speak server via REST, get full WAV back */
 async function textToSpeech(
   text: string,
+  instruct: string,
   clientWs: any,
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(SPEAK_WS);
-
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({ text, voice: "Vivian", language: "English" }),
-      );
-    };
-
-    ws.onmessage = (event: MessageEvent) => {
-      if (typeof event.data === "string") {
-        // JSON control message — done signal
-        const data = JSON.parse(event.data);
-        if (data.done) {
-          // Signal client that audio is complete
-          clientWs.send(JSON.stringify({ type: "audio_done" }));
-          ws.close();
-          resolve();
-        }
-      } else {
-        // Binary PCM audio chunk — forward to client
-        const buf =
-          event.data instanceof ArrayBuffer
-            ? event.data
-            : event.data instanceof Blob
-              ? null // handle below
-              : (event.data as any).buffer;
-
-        if (buf) {
-          clientWs.send(
-            JSON.stringify({ type: "audio_chunk", sampleRate: 24000 }),
-          );
-          clientWs.send(buf);
-        }
-      }
-    };
-
-    ws.onerror = (err) => {
-      console.error("TTS WS error:", err);
-      reject(err);
-    };
+  const response = await fetch("http://localhost:9800/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text,
+      voice: "Vivian",
+      language: "English",
+      instruct,
+    }),
   });
+
+  if (!response.ok) {
+    throw new Error(`TTS failed: ${response.status} ${await response.text()}`);
+  }
+
+  const wavData = await response.arrayBuffer();
+  console.log(`[TTS] Generated ${(wavData.byteLength / 1024).toFixed(1)}KB WAV, instruct="${instruct}"`);
+
+  // Send full WAV to client as single binary message
+  clientWs.send(JSON.stringify({ type: "audio_wav", size: wavData.byteLength }));
+  clientWs.send(Buffer.from(wavData));
+  clientWs.send(JSON.stringify({ type: "audio_done" }));
 }
 
 /** Process accumulated audio: STT → LLM → TTS */
@@ -110,23 +116,30 @@ async function processAudio(
   session.processing = true;
   clientWs.send(JSON.stringify({ type: "status", status: "transcribing" }));
 
-  // Combine chunks and send to listen for transcription
-  const allAudio = Buffer.concat(audioChunks);
-
-  // Use REST endpoint for reliability (send as wav)
-  const formData = new FormData();
-  // Create a minimal WAV header for raw PCM
-  const wavBuffer = createWav(allAudio, 16000);
-  formData.append("file", new Blob([wavBuffer], { type: "audio/wav" }), "audio.wav");
-
   try {
-    const sttResponse = await fetch("http://localhost:9801/transcribe", {
-      method: "POST",
-      body: formData,
-    });
+    // Send raw PCM chunks to listen via WebSocket
+    const transcript = await new Promise<string>((resolve, reject) => {
+      const sttWs = new WebSocket("ws://localhost:9801/ws/stream");
 
-    const sttResult = (await sttResponse.json()) as { text: string };
-    const transcript = sttResult.text?.trim();
+      sttWs.onopen = () => {
+        for (const chunk of audioChunks) {
+          sttWs.send(chunk);
+        }
+        sttWs.send(JSON.stringify({ action: "done" }));
+      };
+
+      sttWs.onmessage = (event: MessageEvent) => {
+        const data = JSON.parse(event.data as string);
+        if (data.final) {
+          sttWs.close();
+          resolve(data.text?.trim() || "");
+        }
+      };
+
+      sttWs.onerror = (err) => {
+        reject(err);
+      };
+    });
 
     if (!transcript) {
       clientWs.send(JSON.stringify({ type: "status", status: "idle" }));
@@ -147,9 +160,17 @@ async function processAudio(
       JSON.stringify({ type: "response", text: agentResponse }),
     );
 
-    // Generate speech
+    // Track conversation history
+    session.history.push({ role: "user", text: transcript });
+    session.history.push({ role: "agent", text: agentResponse });
+
+    // Determine voice style from conversation context
     clientWs.send(JSON.stringify({ type: "status", status: "speaking" }));
-    await textToSpeech(agentResponse, clientWs);
+    const instruct = await getInstruct(session.history);
+    console.log(`[INSTRUCT] "${instruct}"`);
+
+    // Generate speech
+    await textToSpeech(agentResponse, instruct, clientWs);
   } catch (err) {
     console.error("Pipeline error:", err);
     clientWs.send(
@@ -159,29 +180,6 @@ async function processAudio(
 
   clientWs.send(JSON.stringify({ type: "status", status: "idle" }));
   session.processing = false;
-}
-
-/** Create a WAV file from raw int16 PCM data */
-function createWav(pcmData: Buffer, sampleRate: number): Buffer {
-  const header = Buffer.alloc(44);
-  const dataSize = pcmData.length;
-  const fileSize = 36 + dataSize;
-
-  header.write("RIFF", 0);
-  header.writeUInt32LE(fileSize, 4);
-  header.write("WAVE", 8);
-  header.write("fmt ", 12);
-  header.writeUInt32LE(16, 16); // fmt chunk size
-  header.writeUInt16LE(1, 20); // PCM format
-  header.writeUInt16LE(1, 22); // mono
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28); // byte rate
-  header.writeUInt16LE(2, 32); // block align
-  header.writeUInt16LE(16, 34); // bits per sample
-  header.write("data", 36);
-  header.writeUInt32LE(dataSize, 40);
-
-  return Buffer.concat([header, pcmData]);
 }
 
 // --- Server ---
@@ -212,6 +210,7 @@ const server = Bun.serve({
         sessionId,
         sttBuffer: [],
         processing: false,
+        history: [],
       });
       (ws as any)._sessionId = sessionId;
       ws.send(JSON.stringify({ type: "session", sessionId }));
